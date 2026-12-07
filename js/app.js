@@ -1,18 +1,32 @@
-import { auth, db, storage } from './auth.js';
-import {
-  onAuthStateChanged,
-  createUserWithEmailAndPassword,
-  signInWithEmailAndPassword,
-  sendPasswordResetEmail,
-  signOut
-} from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-auth.js';
-import {
-  collection, doc, addDoc, setDoc, updateDoc, deleteDoc, getDoc, getDocs,
-  onSnapshot, serverTimestamp, query, where, writeBatch, arrayUnion, arrayRemove
-} from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js';
-import {
-  ref as storageRef, uploadBytesResumable, getDownloadURL, deleteObject
-} from 'https://www.gstatic.com/firebasejs/10.12.0/firebase-storage.js';
+import { supabase } from './auth.js';
+
+// Throw on Supabase errors so existing try/catch blocks keep working.
+async function sb(promise) {
+  const { data, error } = await promise;
+  if (error) throw error;
+  return data;
+}
+
+// Live table subscription: loads rows (RLS-filtered on the server), then
+// reloads whenever the table changes. Returns an unsubscribe function,
+// like Firestore's onSnapshot.
+function liveTable(table, onRows, filter) {
+  let alive = true;
+  const load = async () => {
+    let q = supabase.from(table).select('*');
+    if (filter) q = filter(q);
+    const { data, error } = await q;
+    if (!alive) return;
+    if (error) { console.warn(`${table} load:`, error.message); return; }
+    onRows(data || []);
+  };
+  load();
+  const channel = supabase
+    .channel('live-' + table + '-' + Math.random().toString(36).slice(2))
+    .on('postgres_changes', { event: '*', schema: 'public', table }, load)
+    .subscribe();
+  return () => { alive = false; supabase.removeChannel(channel); };
+}
 
 // ── COURSE DATA ────────────────────────────────────────────────
 const COURSE_DATA = {
@@ -257,9 +271,6 @@ let unsubStudents  = null;
 let unsubScores    = null;
 let unsubMaterials = null;
 let matAdminFilter = 'all'; // 자료 관리 탭 과목 필터
-let studySlots     = [];
-let studyBookings  = {};   // { slotId: booking[] }
-let unsubStudySlots = null;
 let apScores        = [];
 let unsubApScores   = null;
 let currentRole        = 'teacher';
@@ -292,13 +303,15 @@ function getSelfStudyTask(pct) {
 // ── AUTH ERROR MESSAGES ────────────────────────────────────────
 function getAuthErrorMessage(code) {
   const map = {
-    'auth/user-not-found':       '등록되지 않은 이메일입니다.',
-    'auth/wrong-password':       '비밀번호가 올바르지 않습니다.',
-    'auth/invalid-credential':   '이메일 또는 비밀번호가 올바르지 않습니다.',
-    'auth/email-already-in-use': '이미 사용 중인 이메일입니다.',
-    'auth/weak-password':        '비밀번호는 6자 이상이어야 합니다.',
-    'auth/invalid-email':        '올바른 이메일 형식이 아닙니다.',
-    'auth/too-many-requests':    '시도 횟수가 초과됐습니다. 잠시 후 다시 시도해주세요.',
+    'invalid_credentials':        '이메일 또는 비밀번호가 올바르지 않습니다.',
+    'email_not_confirmed':        '이메일 인증이 필요합니다. 받은편지함의 인증 링크를 눌러주세요.',
+    'user_already_exists':        '이미 사용 중인 이메일입니다.',
+    'email_exists':               '이미 사용 중인 이메일입니다.',
+    'weak_password':              '비밀번호는 6자 이상이어야 합니다.',
+    'validation_failed':          '올바른 이메일 형식이 아닙니다.',
+    'email_address_invalid':      '올바른 이메일 형식이 아닙니다.',
+    'over_request_rate_limit':    '시도 횟수가 초과됐습니다. 잠시 후 다시 시도해주세요.',
+    'over_email_send_rate_limit': '메일 발송 한도를 넘었습니다. 잠시 후 다시 시도해주세요.',
   };
   return map[code] || '오류가 발생했습니다. 다시 시도해주세요.';
 }
@@ -337,7 +350,9 @@ document.getElementById('btn-forgot-pw').addEventListener('click', async () => {
   errorEl.textContent = '';
   msgEl.textContent   = '발송 중...';
   try {
-    await sendPasswordResetEmail(auth, email);
+    await sb(supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: location.origin + location.pathname
+    }));
     msgEl.textContent = `✓ ${email} 로 재설정 메일을 발송했습니다. 받은편지함을 확인해주세요.`;
     msgEl.classList.add('reset-success');
   } catch (err) {
@@ -354,7 +369,7 @@ document.getElementById('btn-login').addEventListener('click', async () => {
   if (!email || !password) { errorEl.textContent = '이메일과 비밀번호를 입력해주세요.'; return; }
   btn.textContent = '로그인 중...'; btn.disabled = true; errorEl.textContent = '';
   try {
-    await signInWithEmailAndPassword(auth, email, password);
+    await sb(supabase.auth.signInWithPassword({ email, password }));
   } catch (err) {
     errorEl.textContent = getAuthErrorMessage(err.code);
     btn.textContent = '로그인'; btn.disabled = false;
@@ -383,19 +398,23 @@ document.getElementById('btn-signup').addEventListener('click', async () => {
   const grade  = role === 'student' ? (document.getElementById('signup-grade').value  || '') : '';
   const school = role === 'student' ? (document.getElementById('signup-school').value.trim() || '') : '';
 
-  btn.textContent = '가입 중...'; btn.disabled = true; errorEl.textContent = '';
+  btn.textContent = '가입 중...'; btn.disabled = true; errorEl.textContent = ''; errorEl.style.color = '';
   try {
-    const cred = await createUserWithEmailAndPassword(auth, email, password);
-    const uid  = cred.user.uid;
-
-    // Save user profile
-    const profileData = { name, email, role, createdAt: serverTimestamp() };
-    if (grade)            profileData.grade            = grade;
-    if (school)           profileData.school           = school;
-    if (linkedChildEmail) profileData.linkedChildEmail = linkedChildEmail;
-    await setDoc(doc(db, 'users', uid), profileData);
-
-    // Student doc is auto-created in onAuthStateChanged after profile is confirmed
+    // Profile row (and the student record for students) is created by the
+    // on_auth_user_created trigger from this metadata; see supabase/schema.sql.
+    const data = await sb(supabase.auth.signUp({
+      email, password,
+      options: {
+        data: { name, role, grade, school, linkedChildEmail },
+        emailRedirectTo: location.origin + location.pathname
+      }
+    }));
+    if (!data.session) {
+      // Email confirmation is on: no session until the link is clicked.
+      errorEl.style.color = 'var(--green)';
+      errorEl.textContent = `✓ ${email} 로 인증 메일을 보냈습니다. 링크를 누른 뒤 로그인해주세요.`;
+      btn.textContent = '회원가입'; btn.disabled = false;
+    }
   } catch (err) {
     errorEl.textContent = getAuthErrorMessage(err.code);
     btn.textContent = '회원가입'; btn.disabled = false;
@@ -405,44 +424,38 @@ document.getElementById('btn-signup').addEventListener('click', async () => {
 document.getElementById('btn-logout').addEventListener('click', async () => {
   if (unsubStudents)   { unsubStudents();   unsubStudents   = null; }
   if (unsubScores)     { unsubScores();     unsubScores     = null; }
-  if (unsubStudySlots) { unsubStudySlots(); unsubStudySlots = null; }
-  await signOut(auth);
+  if (unsubMaterials)  { unsubMaterials();  unsubMaterials  = null; }
+  if (unsubApScores)   { unsubApScores();   unsubApScores   = null; }
+  await supabase.auth.signOut();
 });
 
 // ── AUTH STATE ─────────────────────────────────────────────────
-onAuthStateChanged(auth, async (user) => {
+// Supabase advises not to await other Supabase calls inside this callback,
+// so the work is deferred with setTimeout. Token refreshes for the same
+// user do not re-initialize the app.
+supabase.auth.onAuthStateChange((event, session) => {
+  if (event === 'PASSWORD_RECOVERY') {
+    setTimeout(async () => {
+      const pw = prompt('새 비밀번호를 입력해주세요 (6자 이상).');
+      if (!pw) return;
+      const { error } = await supabase.auth.updateUser({ password: pw });
+      alert(error ? '비밀번호 변경 오류: ' + error.message : '비밀번호가 변경됐습니다.');
+    }, 0);
+  }
+  const user = session?.user || null;
+  if (user && currentUser?.uid === user.id) return;
+  setTimeout(() => handleAuthUser(user), 0);
+});
+
+async function handleAuthUser(user) {
   if (user) {
-    currentUser = user;
+    currentUser = { uid: user.id, email: (user.email || '').toLowerCase() };
 
-    // Retry getting user profile up to 3 times (race with signup setDoc)
-    let snap;
-    for (let i = 0; i < 3; i++) {
-      snap = await getDoc(doc(db, 'users', user.uid));
-      if (snap.exists()) break;
-      await new Promise(r => setTimeout(r, 600));
-    }
-    currentUserProfile = snap.exists()
-      ? { uid: user.uid, ...snap.data() }
-      : { uid: user.uid, name: user.email, role: 'student' };
-
-    // Auto-ensure student doc exists (handles signup race condition)
-    if (currentUserProfile.role === 'student') {
-      const email = user.email.toLowerCase();
-      const q = query(collection(db, 'students'), where('linkedEmail', '==', email));
-      const existing = await getDocs(q);
-      if (existing.empty) {
-        try {
-          await addDoc(collection(db, 'students'), {
-            name:        currentUserProfile.name   || email,
-            grade:       currentUserProfile.grade  || '',
-            school:      currentUserProfile.school || '',
-            linkedEmail: email,
-            subjects:    [],
-            createdAt: serverTimestamp(), autoCreated: true
-          });
-        } catch (e) { console.warn('student doc create:', e.message); }
-      }
-    }
+    const { data: profile } = await supabase
+      .from('users').select('*').eq('id', user.id).maybeSingle();
+    currentUserProfile = profile
+      ? { uid: user.id, ...profile }
+      : { uid: user.id, name: user.email, role: 'student' };
 
     document.getElementById('auth-screen').style.display = 'none';
     document.getElementById('app-gate').style.display    = 'flex';
@@ -451,14 +464,14 @@ onAuthStateChanged(auth, async (user) => {
     initApp();
   } else {
     currentUser = null; currentUserProfile = null;
-    students = []; scores = []; studySlots = []; studyBookings = {};
+    students = []; scores = [];
     if (chartChapter) { chartChapter.destroy(); chartChapter = null; }
     if (chartDist)    { chartDist.destroy();    chartDist    = null; }
     if (chartTrend)   { chartTrend.destroy();   chartTrend   = null; }
     document.getElementById('auth-screen').style.display = 'flex';
     document.getElementById('app-gate').style.display    = 'none';
   }
-});
+}
 
 // ── APP INIT ───────────────────────────────────────────────────
 function initApp() {
@@ -492,22 +505,22 @@ function initApp() {
   const navAp = document.getElementById('nav-ap');
   if (navAp) navAp.style.display = role === 'teacher' ? '' : 'none';
 
-  setupFirestoreListeners();
+  setupListeners();
   setTodayDates();
   populateSubjectDropdowns();
   showView('dashboard');
 }
 
-// ── FIRESTORE LISTENERS ────────────────────────────────────────
-function setupFirestoreListeners() {
+// ── LIVE DATA LISTENERS ────────────────────────────────────────
+function setupListeners() {
   if (unsubStudents)   unsubStudents();
   if (unsubScores)     unsubScores();
   if (unsubMaterials)  unsubMaterials();
-  if (unsubStudySlots) unsubStudySlots();
   if (unsubApScores)   unsubApScores();
 
-  unsubStudents = onSnapshot(collection(db, 'students'), snap => {
-    students = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  // Row Level Security already limits each table to what this user may see.
+  unsubStudents = liveTable('students', rows => {
+    students = rows;
 
     // Resolve currentStudentView for student / parent roles
     if (currentRole === 'student') {
@@ -527,30 +540,22 @@ function setupFirestoreListeners() {
     updateApNavVisibility();
   });
 
-  unsubScores = onSnapshot(collection(db, 'scores'), snap => {
-    scores = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  unsubScores = liveTable('scores', rows => {
+    scores = rows;
     renderDashboard();
     renderStats();
   });
 
-  // Materials listener — teacher gets all; student/parent gets only permitted files
+  // Materials — teacher gets all; student/parent only files shared with them (RLS)
   const isTeacher = currentUserProfile?.role === 'teacher';
-  const matQ = isTeacher
-    ? collection(db, 'materials')
-    : query(collection(db, 'materials'),
-        where('allowedEmails', 'array-contains',
-              (currentUser?.email || '').toLowerCase()));
-
-  unsubMaterials = onSnapshot(matQ, snap => {
-    materials = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  unsubMaterials = liveTable('materials', rows => {
+    materials = rows;
     renderMaterials();
     if (isTeacher) renderMaterialsAdmin();
   });
 
-  setupStudyListeners();
-
-  unsubApScores = onSnapshot(collection(db, 'apScores'), snap => {
-    apScores = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+  unsubApScores = liveTable('apScores', rows => {
+    apScores = rows;
     // Re-render AP view if it's currently active
     const apView = document.getElementById('view-ap');
     if (apView?.classList.contains('active')) renderApView();
@@ -560,7 +565,7 @@ function setupFirestoreListeners() {
 }
 
 // ── NAVIGATION ─────────────────────────────────────────────────
-const views = ['dashboard', 'add-score', 'students', 'stats', 'materials', 'materials-admin', 'study', 'ap'];
+const views = ['dashboard', 'add-score', 'students', 'stats', 'materials', 'materials-admin', 'ap'];
 function showView(name) {
   views.forEach(v => {
     document.getElementById('view-' + v)?.classList.toggle('active', v === name);
@@ -573,7 +578,6 @@ function showView(name) {
   if (name === 'stats')            renderStats();
   if (name === 'materials')        renderMaterials();
   if (name === 'materials-admin') { renderMaterialsAdmin(); initMaterialsUploadForm(); }
-  if (name === 'study')            renderStudy();
   if (name === 'ap')               renderApView();
 }
 document.querySelectorAll('[data-view]').forEach(el => {
@@ -668,6 +672,7 @@ function renderDashboard() {
 
   const tsMs = ts => {
     if (!ts) return 0;
+    if (typeof ts === 'string') return Date.parse(ts) || 0;
     if (typeof ts.toMillis === 'function') return ts.toMillis();
     if (ts.seconds != null) return ts.seconds * 1000 + (ts.nanoseconds || 0) / 1e6;
     return 0;
@@ -1088,9 +1093,9 @@ document.getElementById('btn-save-score').addEventListener('click', async () => 
 
   btn.textContent = '저장 중...'; btn.disabled = true;
   try {
-    await addDoc(collection(db, 'scores'), {
-      ...entryData, createdBy: currentUser.uid, createdAt: serverTimestamp()
-    });
+    await sb(supabase.from('scores').insert({
+      ...entryData, createdBy: currentUser.uid
+    }));
     const st = students.find(s => s.id === entryData.studentId);
     showResultCard(entryData, st);
     showMsg('저장됐습니다!', 'green');
@@ -1260,7 +1265,7 @@ async function saveStudentEdit(studentId, card) {
   const grade    = card.querySelector('.edit-grade').value;
   const subjects = Array.from(card.querySelectorAll('.edit-subject-wrap input:checked')).map(cb => cb.value);
   try {
-    await updateDoc(doc(db, 'students', studentId), { school, grade, subjects });
+    await sb(supabase.from('students').update({ school, grade, subjects }).eq('id', studentId));
     const form = document.getElementById('edit-' + studentId);
     if (form) form.style.display = 'none';
   } catch (err) { alert('저장 오류: ' + err.message); }
@@ -1269,11 +1274,8 @@ async function saveStudentEdit(studentId, card) {
 async function deleteStudent(studentId) {
   if (!confirm('이 학생과 모든 점수 기록을 삭제할까요?')) return;
   try {
-    const batch    = writeBatch(db);
-    batch.delete(doc(db, 'students', studentId));
-    const snapDocs = await getDocs(query(collection(db, 'scores'), where('studentId', '==', studentId)));
-    snapDocs.forEach(d => batch.delete(d.ref));
-    await batch.commit();
+    // scores and apScores rows are removed by ON DELETE CASCADE
+    await sb(supabase.from('students').delete().eq('id', studentId));
   } catch (err) { alert('삭제 오류: ' + err.message); }
 }
 
@@ -1338,7 +1340,7 @@ function renderStats() {
     document.querySelectorAll('[data-del-score]').forEach(btn => {
       btn.addEventListener('click', async () => {
         if (!confirm('이 점수 기록을 삭제할까요?')) return;
-        try { await deleteDoc(doc(db, 'scores', btn.dataset.delScore)); }
+        try { await sb(supabase.from('scores').delete().eq('id', btn.dataset.delScore)); }
         catch (err) { alert('삭제 오류: ' + err.message); }
       });
     });
@@ -1396,6 +1398,7 @@ function renderStats() {
 
   const tsMillis = ts => {
     if (!ts) return 0;
+    if (typeof ts === 'string') return Date.parse(ts) || 0;
     if (typeof ts.toMillis === 'function') return ts.toMillis();
     if (ts.seconds != null) return ts.seconds * 1000 + (ts.nanoseconds || 0) / 1e6;
     return 0;
@@ -1481,7 +1484,7 @@ function renderMaterials() {
           <div class="mat-student-title">${m.title}</div>
         </div>
       </div>
-      <a href="${m.downloadUrl}" target="_blank" rel="noopener" class="btn-download">
+      <a href="#" onclick="matOpen('${m.id}'); return false;" class="btn-download">
         📥 열기
       </a>
     </div>
@@ -1531,7 +1534,7 @@ function renderMaterialsAdmin() {
 
   const cards = visible.map(m => {
     const allowed    = new Set(m.allowedEmails || []);
-    const uploadedAt = m.createdAt?.toDate?.()?.toLocaleDateString('ko-KR') || '';
+    const uploadedAt = m.createdAt ? new Date(m.createdAt).toLocaleDateString('ko-KR') : '';
 
     const studentItems = students.filter(s => s.linkedEmail).map(s => {
       const on = allowed.has(s.linkedEmail.toLowerCase());
@@ -1652,35 +1655,27 @@ async function matUpload() {
   progText.textContent = '0%';
 
   try {
-    // Firestore 문서 ID 먼저 확보
-    const matDocRef = doc(collection(db, 'materials'));
-    const spath     = `materials/${matDocRef.id}/${file.name}`;
-    const fRef      = storageRef(storage, spath);
+    // Storage keys must be ASCII-safe; the original name is kept in fileName.
+    const matId    = crypto.randomUUID();
+    const safeName = file.name.replace(/[^A-Za-z0-9._-]/g, '_');
+    const spath    = `${matId}/${safeName}`;
 
-    const task = uploadBytesResumable(fRef, file);
-    await new Promise((resolve, reject) => {
-      task.on('state_changed',
-        snap => {
-          const pct = Math.round(snap.bytesTransferred / snap.totalBytes * 100);
-          progBar.style.width  = pct + '%';
-          progText.textContent = pct + '%';
-        },
-        reject,
-        resolve
-      );
-    });
+    // supabase-js has no upload progress events, so show an indeterminate bar.
+    progBar.style.width  = '100%';
+    progText.textContent = '…';
+    await sb(supabase.storage.from('materials').upload(spath, file, {
+      contentType: 'application/pdf'
+    }));
+    progText.textContent = '100%';
 
-    const downloadUrl = await getDownloadURL(task.snapshot.ref);
-
-    await setDoc(matDocRef, {
+    await sb(supabase.from('materials').insert({
+      id: matId,
       title, subject, chapter,
       fileName: file.name,
       storagePath: spath,
-      downloadUrl,
       allowedEmails: [],
-      createdAt:  serverTimestamp(),
       createdBy:  currentUser.uid
-    });
+    }));
 
     progWrap.style.display = 'none';
     msgEl.textContent = `✓ "${title}" 업로드 완료!`;
@@ -1708,9 +1703,11 @@ async function matUpload() {
 // ── 접근 토글 (전역 — inline onclick에서 호출) ─────────────────────
 window.matToggleAccess = async function (materialId, email, checked) {
   try {
-    await updateDoc(doc(db, 'materials', materialId), {
-      allowedEmails: checked ? arrayUnion(email) : arrayRemove(email)
-    });
+    const m = materials.find(x => x.id === materialId);
+    const current = new Set(m?.allowedEmails || []);
+    if (checked) current.add(email); else current.delete(email);
+    await sb(supabase.from('materials')
+      .update({ allowedEmails: [...current] }).eq('id', materialId));
   } catch (err) {
     alert('권한 변경 오류: ' + err.message);
   }
@@ -1732,799 +1729,29 @@ window.matDelete = async function (materialId, storagePath) {
   if (!confirm('이 파일을 삭제하면 모든 학생의 접근이 해제됩니다.\n정말 삭제하시겠습니까?')) return;
   try {
     if (storagePath) {
-      await deleteObject(storageRef(storage, storagePath)).catch(() => {});
+      await supabase.storage.from('materials').remove([storagePath]);
     }
-    await deleteDoc(doc(db, 'materials', materialId));
+    await sb(supabase.from('materials').delete().eq('id', materialId));
   } catch (err) {
     alert('삭제 오류: ' + err.message);
   }
 };
 
-
-// ══════════════════════════════════════════════════════════════
-// ── STUDY WITH ME — 시간 슬롯 선택 예약 ────────────────────────
-// ══════════════════════════════════════════════════════════════
-//
-// ▶ EmailJS 설정 — 아래 5개 상수를 본인 계정 정보로 교체하세요.
-//   https://www.emailjs.com
-//
-//   학생 템플릿 변수: {{to_name}}, {{to_email}}, {{session_date}},
-//                     {{session_time}}, {{zoom_link}}, {{session_note}}, {{action}}
-//   선생님 템플릿 변수: {{to_email}}, {{student_name}}, {{student_email}},
-//                       {{session_date}}, {{session_time}}, {{session_note}}, {{action}}
-//
-const EMAILJS_PUBLIC_KEY       = 'vhB9j4uaRQEObhaqp';
-const EMAILJS_SERVICE_ID       = 'service_fayibd9';
-const EMAILJS_TEMPLATE_STUDENT = 'template_o1ql2gl';
-const EMAILJS_TEMPLATE_TEACHER = 'template_ossvrgq';
-const TEACHER_EMAIL            = 'yeju.seol572@gmail.com';
-
-// ── 추가 상태 ──────────────────────────────────────────────────
-let teacherSlotPreview    = [];   // 폼에서 생성 중인 슬롯 목록
-let studentSlotSelections = {};   // { slotId: string[] } 학생 토글 상태
-let teacherTzPref         = 'ET'; // 선생님 시간대 설정 ('ET' | 'KST')
-
-// ── 지원 시간대 목록 ────────────────────────────────────────────
-const TZ_LIST = [
-  { id: 'KST', flag: '🇰🇷', name: 'KST (한국)',   utc:  9, dstUtc:  9 },
-  { id: 'JST', flag: '🇯🇵', name: 'JST (일본)',   utc:  9, dstUtc:  9 },
-  { id: 'ET',  flag: '🇺🇸', name: 'ET (동부)',    utc: -5, dstUtc: -4 },
-  { id: 'CT',  flag: '🇺🇸', name: 'CT (중부)',    utc: -6, dstUtc: -5 },
-  { id: 'MT',  flag: '🇺🇸', name: 'MT (산악)',    utc: -7, dstUtc: -6 },
-  { id: 'PT',  flag: '🇺🇸', name: 'PT (서부)',    utc: -8, dstUtc: -7 },
-];
-let studentTzPref = localStorage.getItem('swm_student_tz') || 'KST';
-
-// ── EmailJS 헬퍼 ───────────────────────────────────────────────
-let _emailJsInit = false;
-async function sendStudyEmail(templateId, params) {
-  if (!EMAILJS_PUBLIC_KEY || EMAILJS_PUBLIC_KEY === 'YOUR_PUBLIC_KEY') return;
-  if (!EMAILJS_SERVICE_ID || EMAILJS_SERVICE_ID === 'YOUR_SERVICE_ID') return;
-  if (typeof emailjs === 'undefined') return;
+// ── 파일 열기 (비공개 버킷 → 10분짜리 서명 URL) ──────────────────
+window.matOpen = async function (materialId) {
+  const m = materials.find(x => x.id === materialId);
+  if (!m) return;
+  const win = window.open('', '_blank');   // open now so popup blockers allow it
   try {
-    if (!_emailJsInit) { emailjs.init({ publicKey: EMAILJS_PUBLIC_KEY }); _emailJsInit = true; }
-    await emailjs.send(EMAILJS_SERVICE_ID, templateId, params);
+    const data = await sb(supabase.storage.from('materials')
+      .createSignedUrl(m.storagePath, 600));
+    if (win) win.location.href = data.signedUrl; else location.href = data.signedUrl;
   } catch (err) {
-    console.warn('[Study with Me] 이메일 발송 실패 (예약은 정상 완료됨):', err?.text || err?.message || err);
-  }
-}
-
-// ── 시간 유틸 ──────────────────────────────────────────────────
-function generateTimeSlots(startTime, endTime) {
-  const [sh, sm] = startTime.split(':').map(Number);
-  const [eh, em] = endTime.split(':').map(Number);
-  let cur = sh * 60 + sm;
-  const end = eh * 60 + em;
-  const slots = [];
-  while (cur < end) {
-    slots.push(`${String(Math.floor(cur/60)).padStart(2,'0')}:${String(cur%60).padStart(2,'0')}`);
-    cur += 30;
-  }
-  return slots;
-}
-
-function fmtSlotRange(slots) {
-  if (!slots || slots.length === 0) return '—';
-  const sorted = [...slots].sort();
-  const last = sorted[sorted.length - 1];
-  const [h, m] = last.split(':').map(Number);
-  const endMin = h * 60 + m + 30;
-  const end = `${String(Math.floor(endMin/60)).padStart(2,'0')}:${String(endMin%60).padStart(2,'0')}`;
-  return `${sorted[0]} – ${end}`;
-}
-
-function fmtDate(dateStr) {
-  if (!dateStr) return '';
-  const days = ['일','월','화','수','목','금','토'];
-  const d = new Date(dateStr + 'T12:00:00');
-  return `${dateStr} (${days[d.getDay()]})`;
-}
-
-// ── 시간대 헬퍼 (ET ↔ KST) ────────────────────────────────────
-// US DST: 3월 둘째 일요일(EDT 시작) ~ 11월 첫째 일요일(EST 복귀)
-function getETLabel(dateStr) {
-  const d = new Date(dateStr + 'T12:00:00');
-  const year = d.getFullYear();
-  const mar1dow = new Date(year, 2, 1).getDay();
-  const firstSunMar = mar1dow === 0 ? 1 : 8 - mar1dow;
-  const dstStart = new Date(year, 2, firstSunMar + 7); // 3월 둘째 일요일
-  const nov1dow  = new Date(year, 10, 1).getDay();
-  const firstSunNov = nov1dow === 0 ? 1 : 8 - nov1dow;
-  const dstEnd   = new Date(year, 10, firstSunNov);    // 11월 첫째 일요일
-  return d >= dstStart && d < dstEnd ? 'EDT' : 'EST';
-}
-
-// ET 시간 → KST 변환 (EDT+13h / EST+14h)
-function toKST(dateStr, timeStr) {
-  const offset = getETLabel(dateStr) === 'EDT' ? 13 : 14;
-  const [h, m] = timeStr.split(':').map(Number);
-  const totalMin = h * 60 + m + offset * 60;
-  return {
-    time: `${String(Math.floor(totalMin / 60) % 24).padStart(2,'0')}:${String(totalMin % 60).padStart(2,'0')}`,
-    nextDay: totalMin >= 24 * 60
-  };
-}
-
-// KST 시간 → ET 변환 (KST−13h EDT / KST−14h EST)
-function toET(dateStr, timeStr) {
-  const offset = getETLabel(dateStr) === 'EDT' ? 13 : 14;
-  const [h, m] = timeStr.split(':').map(Number);
-  const totalMin = ((h * 60 + m - offset * 60) % (24 * 60) + 24 * 60) % (24 * 60);
-  const prevDay  = h * 60 + m - offset * 60 < 0;
-  return {
-    time: `${String(Math.floor(totalMin / 60)).padStart(2,'0')}:${String(totalMin % 60).padStart(2,'0')}`,
-    prevDay
-  };
-}
-
-// ── 범용 시간대 변환 ───────────────────────────────────────────
-// DST 여부 (ET 로직 재사용)
-function isDST(dateStr) { return getETLabel(dateStr) === 'EDT'; }
-
-// 시간대 ID → UTC 오프셋(시간)
-function getOffset(tzId, dateStr) {
-  const tz = TZ_LIST.find(t => t.id === tzId);
-  if (!tz) return 0;
-  return (tz.utc === tz.dstUtc || !isDST(dateStr)) ? tz.utc : tz.dstUtc;
-}
-
-// 시간대 ID → 표시 레이블 ("EDT", "KST", "PDT" 등)
-function getTZLabel(tzId, dateStr) {
-  const dst = isDST(dateStr);
-  const labels = { KST:'KST', JST:'JST', ET: dst?'EDT':'EST', CT: dst?'CDT':'CST', MT: dst?'MDT':'MST', PT: dst?'PDT':'PST' };
-  return labels[tzId] || tzId;
-}
-
-// fromTZ의 timeStr → toTZ로 변환, {time, dayDiff(-1/0/1)} 반환
-function convertTime(dateStr, timeStr, fromTZ, toTZ) {
-  if (fromTZ === toTZ) return { time: timeStr, dayDiff: 0 };
-  const diff = (getOffset(toTZ, dateStr) - getOffset(fromTZ, dateStr)) * 60; // minutes
-  const [h, m] = timeStr.split(':').map(Number);
-  const total  = h * 60 + m + diff;
-  const wrapped = ((total % 1440) + 1440) % 1440;
-  return {
-    time: `${String(Math.floor(wrapped/60)).padStart(2,'0')}:${String(wrapped%60).padStart(2,'0')}`,
-    dayDiff: total < 0 ? -1 : total >= 1440 ? 1 : 0
-  };
-}
-
-// 학생 뷰: 슬롯 범위를 학생 TZ로 변환해 HTML 반환
-function fmtRangeForStudent(slots, dateStr, sourceTZ) {
-  if (!slots || slots.length === 0) return '—';
-  const srcTZ   = sourceTZ || 'ET';
-  const sorted  = [...slots].sort();
-  const first   = sorted[0];
-  const last    = sorted[sorted.length - 1];
-  const [lh, lm] = last.split(':').map(Number);
-  const srcEnd  = `${String(Math.floor((lh*60+lm+30)/60)).padStart(2,'0')}:${String((lh*60+lm+30)%60).padStart(2,'0')}`;
-  const cvS     = convertTime(dateStr, first,  srcTZ, studentTzPref);
-  const cvE     = convertTime(dateStr, srcEnd, srcTZ, studentTzPref);
-  const tgtLbl  = getTZLabel(studentTzPref, dateStr);
-  const srcLbl  = getTZLabel(srcTZ, dateStr);
-  const dayNote = cvS.dayDiff !== 0 ? (cvS.dayDiff > 0 ? ' 다음날' : ' 전날') : '';
-  if (srcTZ === studentTzPref)
-    return `${first} – ${srcEnd} <span class="swm-et-label">${srcLbl}</span>`;
-  return `${cvS.time} – ${cvE.time} <span class="swm-et-label">${tgtLbl}</span><span class="swm-tz-kst">${dayNote} ${first} – ${srcEnd} ${srcLbl}</span>`;
-}
-
-// 이메일용: 선택한 슬롯을 1개씩 나열 (병합 없음) — plain text
-// 예) ["15:00","16:30","18:00"] → 3줄 각각 출력
-function fmtSlotListFull(slots, dateStr, sourceTZ) {
-  if (!slots || slots.length === 0) return '—';
-  const srcTZ   = sourceTZ || 'ET';
-  const sorted  = [...slots].sort();
-  const otherTZ = srcTZ === 'KST' ? 'ET' : 'KST';
-  const srcLbl  = dateStr ? getTZLabel(srcTZ, dateStr)   : srcTZ;
-  const othLbl  = dateStr ? getTZLabel(otherTZ, dateStr) : otherTZ;
-
-  return sorted.map(t => {
-    const [h, m] = t.split(':').map(Number);
-    const endMin = h * 60 + m + 30;
-    const tEnd   = `${String(Math.floor(endMin/60)).padStart(2,'0')}:${String(endMin%60).padStart(2,'0')}`;
-    const srcStr = `${t}–${tEnd} ${srcLbl}`;
-    if (!dateStr) return `• ${srcStr}`;
-    const cvS = convertTime(dateStr, t,    srcTZ, otherTZ);
-    const cvE = convertTime(dateStr, tEnd, srcTZ, otherTZ);
-    const day = cvS.dayDiff === 1 ? ' 다음날' : cvS.dayDiff === -1 ? ' 전날' : '';
-    return `• ${srcStr}  (${day.trim() ? day.trim() + ' ' : ''}${cvS.time}–${cvE.time} ${othLbl})`;
-  }).join('\n');
-}
-
-// 슬롯 배열 → HTML 범위 표시 (입력된 시간대 + 반대 시간대)
-// sourceTZ: 'ET'(기본) | 'KST'
-function fmtRangeWithTZ(slots, dateStr, sourceTZ) {
-  if (!slots || slots.length === 0) return '—';
-  const tz = sourceTZ || 'ET';
-  const sorted = [...slots].sort();
-  const first = sorted[0];
-  const last  = sorted[sorted.length - 1];
-  const [lh, lm] = last.split(':').map(Number);
-  const endMin = lh * 60 + lm + 30;
-  const slotEnd = `${String(Math.floor(endMin / 60)).padStart(2,'0')}:${String(endMin % 60).padStart(2,'0')}`;
-
-  if (tz === 'KST') {
-    const eS = toET(dateStr, first);
-    const eE = toET(dateStr, slotEnd);
-    const etLabel = getETLabel(dateStr);
-    const dayNote = eS.prevDay ? ' 전날' : '';
-    return `${first} – ${slotEnd} <span class="swm-et-label">KST</span><span class="swm-tz-kst">${dayNote} ${eS.time} – ${eE.time} ${etLabel}</span>`;
-  }
-  // ET source
-  const etLabel  = getETLabel(dateStr);
-  const kS = toKST(dateStr, first);
-  const kE = toKST(dateStr, slotEnd);
-  const dayNote  = kS.nextDay ? ' 다음날' : '';
-  return `${first} – ${slotEnd} <span class="swm-et-label">${etLabel}</span><span class="swm-tz-kst">${dayNote} ${kS.time} – ${kE.time} KST</span>`;
-}
-
-function getSlotOccupancy(slotId, slotTime) {
-  return (studyBookings[slotId] || []).filter(b => (b.selectedSlots || []).includes(slotTime)).length;
-}
-
-// ── Firestore 리스너 ───────────────────────────────────────────
-function setupStudyListeners() {
-  if (unsubStudySlots) unsubStudySlots();
-  unsubStudySlots = onSnapshot(collection(db, 'studySlots'), async snap => {
-    studySlots = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    studySlots.sort((a, b) =>
-      ((a.date||'') + ((a.availableSlots||[])[0]||'')).localeCompare(
-       (b.date||'') + ((b.availableSlots||[])[0]||''))
-    );
-    const results = await Promise.all(
-      studySlots.map(s =>
-        getDocs(collection(db, 'studySlots', s.id, 'bookings'))
-          .then(bSnap => [s.id, bSnap.docs.map(d => ({ id: d.id, ...d.data() }))])
-          .catch(() => [s.id, []])
-      )
-    );
-    studyBookings = Object.fromEntries(results);
-    renderStudy();
-  });
-}
-
-// ── 렌더 라우터 ────────────────────────────────────────────────
-function renderStudy() {
-  const container = document.getElementById('study-content');
-  if (!container) return;
-  if (currentUserProfile?.role === 'teacher') {
-    renderStudyTeacher(container);
-  } else {
-    renderStudyStudent(container);
-  }
-}
-
-// ══════════════════════════════════════════════════════════════
-// ── 선생님 뷰 ──────────────────────────────────────────────────
-// ══════════════════════════════════════════════════════════════
-function renderStudyTeacher(container) {
-  const today = new Date().toISOString().split('T')[0];
-
-  // ── 슬롯 미리보기 chips ──
-  const slotChipsHtml = teacherSlotPreview.length === 0
-    ? `<div style="font-size:12.5px;color:var(--text-3);padding:8px 0">
-         시작/종료 시간 입력 후 "슬롯 생성" 클릭
-       </div>`
-    : `<div class="swm-slot-chips">
-         ${teacherSlotPreview.map(t => `
-           <span class="swm-slot-chip">
-             ${t}
-             <button onclick="swmRemoveFormSlot('${t}')" title="제거">×</button>
-           </span>`).join('')}
-       </div>`;
-
-  // ── 등록된 세션 카드 ──
-  const slotCards = studySlots.length === 0
-    ? `<div class="empty-state">등록된 세션이 없습니다. 위 폼에서 새 세션을 등록해주세요.</div>`
-    : studySlots.map(s => {
-        const bk          = studyBookings[s.id] || [];
-        const slots       = s.availableSlots || [];
-        const maxPerSlot  = s.maxPerSlot || 99;
-        const totalRange  = fmtSlotRange(slots);
-
-        // 슬롯별 점유율 바
-        const slotBars = slots.map(t => {
-          const occ    = getSlotOccupancy(s.id, t);
-          const pct    = maxPerSlot > 0 ? Math.round(occ / maxPerSlot * 100) : 0;
-          const full   = maxPerSlot > 0 && occ >= maxPerSlot;
-          return `<div class="swm-admin-slot" title="${t}: ${occ}/${maxPerSlot}명">
-            <span class="swm-admin-slot-time">${t}</span>
-            <div class="swm-admin-slot-bar">
-              <div class="swm-admin-slot-fill ${full ? 'full' : ''}" style="width:${Math.min(pct,100)}%"></div>
-            </div>
-            <span class="swm-admin-slot-count">${occ}</span>
-          </div>`;
-        }).join('');
-
-        // 예약자 목록
-        const bookingItems = bk.map(b => {
-          const safeId   = (b.studentUid||'').replace(/'/g,"\\'");
-          const safeName = (b.studentName||'—').replace(/'/g,"\\'");
-          const timeRange = fmtRangeWithTZ(b.selectedSlots || [], s.date, s.timezone);
-          return `
-            <div class="swm-booking-row">
-              <div class="swm-booking-avatar">${initials(b.studentName||b.studentEmail||'?')}</div>
-              <div class="swm-booking-info">
-                <div class="swm-booking-name">${b.studentName||'—'}</div>
-                <div class="swm-booking-email">${b.studentEmail||'—'} · ${timeRange}</div>
-              </div>
-              <button class="btn-sm btn-danger-sm"
-                onclick="swmCancel('${s.id}','${safeId}','${safeName}',true)">취소</button>
-            </div>`;
-        }).join('');
-
-        return `
-          <div class="swm-slot-card" id="swmcard-${s.id}">
-            <div class="swm-slot-inner">
-              <div class="swm-slot-left">
-                <div class="swm-slot-date">${fmtDate(s.date)}</div>
-                <div class="swm-slot-time">${fmtRangeWithTZ(slots, s.date, s.timezone)}</div>
-                ${s.note ? `<div class="swm-note">"${s.note}"</div>` : ''}
-              </div>
-              <div class="swm-slot-right">
-                <span class="badge ${bk.length > 0 ? 'badge-amber' : 'badge-green'}">
-                  예약 ${bk.length}명
-                </span>
-                <a href="${s.zoomLink}" target="_blank" rel="noopener"
-                   class="btn-sm btn-accent-sm">🔗 Zoom</a>
-                <button class="btn-sm swm-toggle-btn"
-                  onclick="swmToggleBookings('${s.id}')">예약자 ▾</button>
-                <button class="btn-sm btn-danger-sm"
-                  onclick="swmDeleteSlot('${s.id}')">삭제</button>
-              </div>
-            </div>
-            ${slots.length > 0 ? `<div class="swm-admin-slots-wrap">${slotBars}</div>` : ''}
-            <div class="swm-bookings-panel" id="swm-panel-${s.id}" style="display:none">
-              ${bookingItems || '<div class="empty-sub">예약자가 없습니다.</div>'}
-            </div>
-          </div>`;
-      }).join('');
-
-  container.innerHTML = `
-    <div class="form-card swm-form-card">
-      <div class="section-title" style="margin-bottom:1rem">새 세션 등록</div>
-      <div class="field-row">
-        <div class="field-group">
-          <label class="field-label">날짜 <span class="req">*</span></label>
-          <input type="date" id="swm-date" min="${today}" value="${today}">
-        </div>
-        <div class="field-group">
-          <label class="field-label">내 시간대</label>
-          <div class="swm-tz-toggle">
-            <label class="swm-tz-opt ${teacherTzPref === 'ET' ? 'active' : ''}">
-              <input type="radio" name="swm-tz" value="ET" ${teacherTzPref === 'ET' ? 'checked' : ''}>
-              🇺🇸 ET
-            </label>
-            <label class="swm-tz-opt ${teacherTzPref === 'KST' ? 'active' : ''}">
-              <input type="radio" name="swm-tz" value="KST" ${teacherTzPref === 'KST' ? 'checked' : ''}>
-              🇰🇷 KST
-            </label>
-          </div>
-        </div>
-        <div class="field-group">
-          <label class="field-label">시작 시간 <span class="req">*</span></label>
-          <input type="time" id="swm-range-start" step="1800">
-        </div>
-        <div class="field-group">
-          <label class="field-label">종료 시간 <span class="req">*</span></label>
-          <input type="time" id="swm-range-end" step="1800">
-        </div>
-        <div class="field-group" style="flex:0 0 auto;justify-content:flex-end">
-          <label class="field-label" style="visibility:hidden">생성</label>
-          <button class="btn-secondary" id="btn-swm-gen" style="white-space:nowrap">슬롯 생성</button>
-        </div>
-      </div>
-
-      <div class="field-group" style="margin-bottom:14px">
-        <label class="field-label">시간 슬롯 (클릭해서 제거)</label>
-        <div id="swm-slot-preview">${slotChipsHtml}</div>
-      </div>
-
-      <div class="field-row">
-        <div class="field-group" style="flex:2">
-          <label class="field-label">Zoom 링크 <span class="req">*</span></label>
-          <input type="url" id="swm-zoom" placeholder="https://zoom.us/j/...">
-        </div>
-        <div class="field-group" style="flex:0 0 130px;min-width:100px">
-          <label class="field-label">슬롯당 최대 인원</label>
-          <input type="number" id="swm-cap" value="3" min="1" max="20">
-        </div>
-      </div>
-
-      <div class="field-group" style="margin-bottom:14px">
-        <label class="field-label">메모 (선택)</label>
-        <textarea id="swm-note" rows="2"
-          placeholder="예: AP Calculus 숙제 도움 가능, 질문 환영"></textarea>
-      </div>
-      <div class="form-actions">
-        <button class="btn-primary" id="btn-swm-save">세션 등록</button>
-        <div id="swm-save-msg" style="font-size:13px;font-weight:500"></div>
-      </div>
-    </div>
-
-    <div class="section-title" style="margin-top:2rem;margin-bottom:1rem">등록된 세션</div>
-    <div id="swm-slots-list">${slotCards}</div>
-  `;
-
-  // 이벤트 리스너
-  document.getElementById('btn-swm-gen')?.addEventListener('click', swmGenerateSlotsFromForm);
-  document.getElementById('btn-swm-save')?.addEventListener('click', saveStudySlot);
-  document.querySelectorAll('[name="swm-tz"]').forEach(r => {
-    r.addEventListener('change', e => {
-      teacherTzPref = e.target.value;
-      document.querySelectorAll('.swm-tz-opt').forEach(l =>
-        l.classList.toggle('active', l.querySelector('input').value === teacherTzPref)
-      );
-    });
-  });
-}
-
-function swmGenerateSlotsFromForm() {
-  const start = document.getElementById('swm-range-start')?.value;
-  const end   = document.getElementById('swm-range-end')?.value;
-  if (!start || !end) { alert('시작 시간과 종료 시간을 먼저 입력해주세요.'); return; }
-  if (start >= end)   { alert('종료 시간은 시작 시간보다 늦어야 합니다.'); return; }
-  teacherSlotPreview = generateTimeSlots(start, end);
-  // 미리보기만 갱신 (full re-render 없이)
-  const wrap = document.getElementById('swm-slot-preview');
-  if (wrap) wrap.innerHTML = teacherSlotPreview.length === 0
-    ? '<div style="font-size:12.5px;color:var(--text-3);padding:8px 0">슬롯이 없습니다.</div>'
-    : `<div class="swm-slot-chips">
-         ${teacherSlotPreview.map(t => `
-           <span class="swm-slot-chip">
-             ${t}
-             <button onclick="swmRemoveFormSlot('${t}')" title="제거">×</button>
-           </span>`).join('')}
-       </div>`;
-}
-
-window.swmRemoveFormSlot = function(time) {
-  teacherSlotPreview = teacherSlotPreview.filter(t => t !== time);
-  const wrap = document.getElementById('swm-slot-preview');
-  if (!wrap) return;
-  if (teacherSlotPreview.length === 0) {
-    wrap.innerHTML = '<div style="font-size:12.5px;color:var(--text-3);padding:8px 0">슬롯이 없습니다.</div>';
-    return;
-  }
-  wrap.innerHTML = `<div class="swm-slot-chips">
-    ${teacherSlotPreview.map(t => `
-      <span class="swm-slot-chip">
-        ${t}
-        <button onclick="swmRemoveFormSlot('${t}')" title="제거">×</button>
-      </span>`).join('')}
-  </div>`;
-};
-
-// ── 세션 저장 ──────────────────────────────────────────────────
-async function saveStudySlot() {
-  const date    = document.getElementById('swm-date')?.value;
-  const zoom    = document.getElementById('swm-zoom')?.value.trim();
-  const cap     = parseInt(document.getElementById('swm-cap')?.value) || 3;
-  const note    = document.getElementById('swm-note')?.value.trim() || '';
-  const msgEl   = document.getElementById('swm-save-msg');
-  const btn     = document.getElementById('btn-swm-save');
-
-  msgEl.textContent = '';
-  if (!date || !zoom) {
-    msgEl.textContent = '날짜와 Zoom 링크를 입력해주세요.';
-    msgEl.style.color = 'var(--red)'; return;
-  }
-  if (teacherSlotPreview.length === 0) {
-    msgEl.textContent = '슬롯을 먼저 생성해주세요.';
-    msgEl.style.color = 'var(--red)'; return;
-  }
-
-  btn.disabled = true; btn.textContent = '등록 중...';
-  try {
-    await addDoc(collection(db, 'studySlots'), {
-      date,
-      availableSlots: teacherSlotPreview,
-      maxPerSlot: cap,
-      timezone: teacherTzPref,
-      zoomLink: zoom, note,
-      createdAt: serverTimestamp(), createdBy: currentUser.uid,
-    });
-    teacherSlotPreview = [];
-    document.getElementById('swm-range-start').value = '';
-    document.getElementById('swm-range-end').value   = '';
-    document.getElementById('swm-zoom').value        = '';
-    document.getElementById('swm-cap').value         = '3';
-    document.getElementById('swm-note').value        = '';
-    msgEl.textContent = '✓ 세션이 등록됐습니다!';
-    msgEl.style.color = 'var(--green)';
-    setTimeout(() => { if (msgEl) msgEl.textContent = ''; }, 3000);
-  } catch (err) {
-    msgEl.textContent = '등록 오류: ' + err.message;
-    msgEl.style.color = 'var(--red)';
-  } finally { btn.disabled = false; btn.textContent = '세션 등록'; }
-}
-
-// ══════════════════════════════════════════════════════════════
-// ── 학생/학부모 뷰 ─────────────────────────────────────────────
-// ══════════════════════════════════════════════════════════════
-function renderStudyStudent(container) {
-  const today = new Date().toISOString().split('T')[0];
-  const uid   = currentUser?.uid;
-  const upcoming = studySlots.filter(s => (s.date || '') >= today);
-
-  // ── 시간대 셀렉터 (섹션 헤더 옆에 인라인 배치) ──
-  const tzSelector = `
-    <div class="swm-tz-inline">
-      <span class="swm-tz-bar-label">🕐 내 시간대</span>
-      <select id="swm-student-tz" class="swm-tz-select">
-        ${TZ_LIST.map(tz =>
-          `<option value="${tz.id}" ${studentTzPref === tz.id ? 'selected' : ''}>${tz.flag} ${tz.name}</option>`
-        ).join('')}
-      </select>
-    </div>`;
-
-  // 내가 예약한 세션
-  const myBookedSlots = upcoming.flatMap(s => {
-    const myBk = (studyBookings[s.id] || []).find(b => b.studentUid === uid);
-    return myBk ? [{ session: s, booking: myBk }] : [];
-  });
-
-  // ── 내 예약 현황 ──
-  const mySection = myBookedSlots.length === 0 ? '' : `
-    <div class="swm-my-section">
-      <div class="section-title" style="margin-bottom:.875rem">내 예약 현황</div>
-      ${myBookedSlots.map(({ session: s, booking: bk }) => `
-        <div class="swm-my-card">
-          <div class="swm-my-info">
-            <div class="swm-slot-date">${fmtDate(s.date)}</div>
-            <div class="swm-slot-time">${fmtRangeForStudent(bk.selectedSlots || [], s.date, s.timezone)}</div>
-            ${s.note ? `<div class="swm-note">"${s.note}"</div>` : ''}
-          </div>
-          <div class="swm-my-actions">
-            <a href="${s.zoomLink}" target="_blank" rel="noopener"
-               class="btn-primary swm-zoom-btn">🎬 Zoom 입장</a>
-            <button class="btn-secondary"
-              onclick="swmCancel('${s.id}','${uid}','${(currentUserProfile?.name||'').replace(/'/g,"\\'")}',false)">
-              예약 취소
-            </button>
-          </div>
-        </div>`).join('')}
-    </div>`;
-
-  // ── 예약 가능 세션 ──
-  let availHtml;
-  if (upcoming.length === 0) {
-    availHtml = `
-      <div class="empty-state" style="padding:3rem 1rem">
-        <div style="font-size:2rem;margin-bottom:.5rem">📅</div>
-        <div>예약 가능한 세션이 없습니다.</div>
-        <div style="font-size:.85rem;color:var(--text-3);margin-top:.25rem">
-          선생님이 세션을 등록하면 여기에 표시됩니다.
-        </div>
-      </div>`;
-  } else {
-    availHtml = upcoming.map(s => {
-      const bk          = studyBookings[s.id] || [];
-      const isMyBooking = bk.some(b => b.studentUid === uid);
-      const slots       = s.availableSlots || [];
-      const maxPerSlot  = s.maxPerSlot || 99;
-      const myBk        = bk.find(b => b.studentUid === uid);
-      const srcTZ       = s.timezone || 'ET';
-
-      // 학생의 현재 선택 상태 복원 (re-render 시 유지)
-      const sel = studentSlotSelections[s.id] || [];
-
-      // 슬롯 버튼 그리드
-      const slotBtns = slots.map(t => {
-        const occ    = getSlotOccupancy(s.id, t);
-        const full   = occ >= maxPerSlot;
-        const picked = sel.includes(t);
-        const myPick = isMyBooking && (myBk?.selectedSlots || []).includes(t);
-
-        // 학생 TZ로 변환
-        const cv      = convertTime(s.date, t, srcTZ, studentTzPref);
-        const cvLabel = getTZLabel(studentTzPref, s.date);
-        const srcLbl  = getTZLabel(srcTZ, s.date);
-        const dayMark = cv.dayDiff === 1 ? '+1일 ' : cv.dayDiff === -1 ? '전날 ' : '';
-        // 학생 TZ = 선생님 TZ이면 원본 TZ 보조 레이블 불필요
-        const secLine = srcTZ !== studentTzPref
-          ? `<span class="swm-time-src">${t} ${srcLbl}</span>`
-          : '';
-
-        let cls = 'swm-time-btn';
-        if (myPick)       cls += ' my-pick';
-        else if (picked)  cls += ' selected';
-        else if (full)    cls += ' full';
-
-        const disabled = isMyBooking || full;
-        return `<button class="${cls}"
-          ${disabled ? 'disabled' : `onclick="swmToggleStudentSlot('${s.id}','${t}')"`}
-          title="${occ}/${maxPerSlot}명">
-          <span class="swm-time-label">${dayMark}${cv.time}</span>
-          <span class="swm-time-kst">${cvLabel}</span>
-          ${secLine}
-          <span class="swm-time-occ">${occ}/${maxPerSlot}</span>
-        </button>`;
-      }).join('');
-
-      // 선택 범위 요약 (학생 TZ 기준)
-      const selRange = sel.length > 0
-        ? `<div class="swm-sel-summary">
-             선택: <strong>${fmtRangeForStudent(sel, s.date, srcTZ)}</strong>
-             (${sel.length * 30}분)
-           </div>`
-        : '';
-
-      const bookBtn = isMyBooking
-        ? ''
-        : sel.length === 0
-          ? `<button class="btn-primary btn-sm" disabled style="opacity:.4;cursor:not-allowed">
-               슬롯을 선택하세요
-             </button>`
-          : `<button class="btn-primary btn-sm" data-book="${s.id}"
-               onclick="swmBook('${s.id}')">
-               예약하기 (${sel.length}개 슬롯, ${sel.length * 30}분)
-             </button>`;
-
-      return `
-        <div class="swm-slot-card ${isMyBooking ? 'swm-slot-booked' : ''}">
-          <div class="swm-slot-inner" style="align-items:flex-start;flex-direction:column;gap:.75rem">
-            <div style="display:flex;justify-content:space-between;width:100%;flex-wrap:wrap;gap:.5rem">
-              <div>
-                <div class="swm-slot-date">${fmtDate(s.date)}</div>
-                <div class="swm-slot-time">${fmtRangeForStudent(slots, s.date, srcTZ)} 중 선택</div>
-                ${s.note ? `<div class="swm-note">"${s.note}"</div>` : ''}
-              </div>
-              ${isMyBooking
-                ? `<span class="badge badge-green" style="align-self:flex-start">✓ 예약 완료</span>`
-                : ''}
-            </div>
-            <div class="swm-time-grid">${slotBtns}</div>
-            ${selRange}
-            <div>${bookBtn}</div>
-          </div>
-        </div>`;
-    }).join('');
-  }
-
-  container.innerHTML = `
-    ${mySection}
-    <div class="swm-avail-header" style="margin-top:${myBookedSlots.length ? '2rem' : '0'}">
-      <div class="section-title" style="margin-bottom:0">예약 가능한 세션</div>
-      ${tzSelector}
-    </div>
-    <div id="swm-avail-list" style="margin-top:1rem">${availHtml}</div>
-  `;
-
-  // 시간대 변경 이벤트
-  document.getElementById('swm-student-tz')?.addEventListener('change', e => {
-    studentTzPref = e.target.value;
-    localStorage.setItem('swm_student_tz', studentTzPref);
-    renderStudy();
-  });
-}
-
-// ── 학생 슬롯 토글 ─────────────────────────────────────────────
-window.swmToggleStudentSlot = function(slotId, time) {
-  if (!studentSlotSelections[slotId]) studentSlotSelections[slotId] = [];
-  const sel = studentSlotSelections[slotId];
-  const idx = sel.indexOf(time);
-  if (idx === -1) sel.push(time);
-  else            sel.splice(idx, 1);
-  studentSlotSelections[slotId] = sel;
-  renderStudy(); // 선택 상태 반영
-};
-
-// ── 예약 ──────────────────────────────────────────────────────
-window.swmBook = async function(slotId) {
-  if (!currentUser || !currentUserProfile) return;
-  const slot = studySlots.find(s => s.id === slotId);
-  if (!slot) return;
-  const selectedSlots = (studentSlotSelections[slotId] || []).sort();
-  if (selectedSlots.length === 0) { alert('시간 슬롯을 선택해주세요.'); return; }
-
-  // 용량 체크
-  const maxPerSlot = slot.maxPerSlot || 99;
-  const overFull = selectedSlots.find(t => getSlotOccupancy(slotId, t) >= maxPerSlot);
-  if (overFull) { alert(`${overFull} 슬롯이 마감됐습니다. 다른 시간을 선택해주세요.`); return; }
-
-  const btn = document.querySelector(`[data-book="${slotId}"]`);
-  if (btn) { btn.disabled = true; btn.textContent = '예약 중...'; }
-
-  try {
-    const bookingData = {
-      studentUid:    currentUser.uid,
-      studentName:   currentUserProfile.name || currentUser.email,
-      studentEmail:  currentUser.email,
-      selectedSlots,
-      bookedAt:      serverTimestamp(),
-    };
-    await setDoc(doc(db, 'studySlots', slotId, 'bookings', currentUser.uid), bookingData);
-
-    // 로컬 상태 즉시 반영
-    if (!studyBookings[slotId]) studyBookings[slotId] = [];
-    studyBookings[slotId].push({ id: currentUser.uid, ...bookingData });
-    delete studentSlotSelections[slotId]; // 선택 초기화
-    renderStudy();
-
-    // 이메일 (비동기, 실패해도 예약 완료)
-    const base = {
-      session_date: fmtDate(slot.date),
-      session_time: fmtSlotListFull(selectedSlots, slot.date, slot.timezone),
-      zoom_link:    slot.zoomLink,
-      session_note: slot.note || '—',
-      action:       '예약 확인',
-    };
-    sendStudyEmail(EMAILJS_TEMPLATE_STUDENT, { ...base,
-      to_email: currentUser.email,
-      to_name:  currentUserProfile.name || currentUser.email,
-    });
-    sendStudyEmail(EMAILJS_TEMPLATE_TEACHER, { ...base,
-      to_email:     TEACHER_EMAIL,
-      student_name:  currentUserProfile.name || currentUser.email,
-      student_email: currentUser.email,
-      action:       '새 예약 알림',
-    });
-  } catch (err) {
-    if (btn) { btn.disabled = false; btn.textContent = '예약하기'; }
-    alert('예약 오류: ' + err.message);
+    if (win) win.close();
+    alert('파일 열기 오류: ' + err.message);
   }
 };
 
-// ── 취소 ──────────────────────────────────────────────────────
-window.swmCancel = async function(slotId, uid, studentName, isTeacherAction) {
-  const slot = studySlots.find(s => s.id === slotId);
-  const msg  = isTeacherAction
-    ? `${studentName} 학생의 예약을 취소하시겠습니까?`
-    : '예약을 취소하시겠습니까?';
-  if (!confirm(msg)) return;
-  try {
-    // 이메일용으로 삭제 전에 booking 데이터 저장
-    const cancelledBk = (studyBookings[slotId] || []).find(b => b.studentUid === uid);
-
-    await deleteDoc(doc(db, 'studySlots', slotId, 'bookings', uid));
-    if (studyBookings[slotId])
-      studyBookings[slotId] = studyBookings[slotId].filter(b => b.studentUid !== uid);
-    renderStudy();
-
-    if (!isTeacherAction && slot) {
-      const base = {
-        session_date: fmtDate(slot.date),
-        session_time: fmtSlotListFull(cancelledBk?.selectedSlots || [], slot.date, slot?.timezone),
-        zoom_link:    slot.zoomLink,
-        session_note: slot.note || '—',
-        action:       '예약 취소 확인',
-      };
-      sendStudyEmail(EMAILJS_TEMPLATE_STUDENT, { ...base,
-        to_email: currentUser.email,
-        to_name:  currentUserProfile?.name || currentUser.email,
-      });
-      sendStudyEmail(EMAILJS_TEMPLATE_TEACHER, { ...base,
-        to_email:     TEACHER_EMAIL,
-        student_name:  currentUserProfile?.name || currentUser.email,
-        student_email: currentUser.email,
-        action:       '예약 취소 알림',
-      });
-    }
-  } catch (err) { alert('취소 오류: ' + err.message); }
-};
-
-// ── 세션 삭제 ─────────────────────────────────────────────────
-window.swmDeleteSlot = async function(slotId) {
-  if (!confirm('이 세션을 삭제하시겠습니까?\n예약한 학생들의 예약도 모두 취소됩니다.')) return;
-  try {
-    const batch = writeBatch(db);
-    (studyBookings[slotId] || []).forEach(b =>
-      batch.delete(doc(db, 'studySlots', slotId, 'bookings', b.id))
-    );
-    batch.delete(doc(db, 'studySlots', slotId));
-    await batch.commit();
-  } catch (err) { alert('삭제 오류: ' + err.message); }
-};
-
-// ── 예약자 패널 토글 ──────────────────────────────────────────
-window.swmToggleBookings = function(slotId) {
-  const panel = document.getElementById('swm-panel-' + slotId);
-  if (!panel) return;
-  const isOpen = panel.style.display !== 'none';
-  panel.style.display = isOpen ? 'none' : 'block';
-  const btn = document.querySelector(`#swmcard-${slotId} .swm-toggle-btn`);
-  if (btn) btn.textContent = isOpen ? '예약자 ▾' : '예약자 ▴';
-};
 
 // ══════════════════════════════════════════════════════════════
 // ── AP MOCK EXAM ──────────────────────────────────────────────
@@ -2889,14 +2116,13 @@ async function saveApScore() {
   btn.textContent = '저장 중…'; btn.disabled = true;
 
   try {
-    await addDoc(collection(db, 'apScores'), {
+    await sb(supabase.from('apScores').insert({
       studentId, subject, examName, date,
       mcqRaw, frqRaw, mcqTotal, frqTotal,
       compositeScore: composite,
       apGrade,
       createdBy: currentUser.uid,
-      createdAt: serverTimestamp(),
-    });
+    }));
     showApMsg('저장됐습니다!', 'green');
     // Reset inputs to 0
     cfg.mcq.forEach(p => { const el = document.getElementById(`ap-mcq-${p.id}`); if (el) el.value = 0; });
@@ -2920,7 +2146,7 @@ function showApMsg(msg, color) {
 window.deleteApScore = async function (id) {
   if (!confirm('이 AP 모의고사 기록을 삭제할까요?')) return;
   try {
-    await deleteDoc(doc(db, 'apScores', id));
+    await sb(supabase.from('apScores').delete().eq('id', id));
   } catch (err) { alert('삭제 오류: ' + err.message); }
 };
 

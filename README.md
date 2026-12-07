@@ -16,4 +16,6 @@ to have a cleaner way to log scores, spot weak chapters, and share progress
 with students and parents directly.
 
 ## Stack
-HTML, CSS, JavaScript
+HTML, CSS, JavaScript, Supabase (Auth, Postgres with Row Level Security, Storage, Realtime)
+
+Database schema and access rules: `supabase/schema.sql`
