@@ -8,7 +8,7 @@ Live: https://yejuseol.github.io/math-tracker/
 - Unit test score logging with MCQ and FRQ breakdown
 - Chapter-level achievement tracking and score trend visualization
 - Role-based access for teacher, student, and parent accounts
-- Covers Algebra 1/2, Precalculus, AP Precalculus, AP Calculus AB/BC
+- Covers Algebra 1 (11 chapters), Algebra 2, Precalculus, AP Precalculus, AP Calculus AB/BC
 
 ## Background
 Started tracking student progress manually in Google Docs, then built this
