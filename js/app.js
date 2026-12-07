@@ -303,8 +303,8 @@ function getNextStep(pct) {
 }
 function getSelfStudyTask(pct) {
   if (pct >= 76) return null;
-  if (pct >= 56) return '📝  자기주도 과제: 틀린 단원의 교재에서 각 Example 별 첫 문제를 직접 다시 풀고, 각 문제별 주요 개념을 영어로 한 문장씩 노트에 정리해오세요.\n예) "Example 1-1. The slope shows the rate of change of a line."';
-  return '📚  자기주도 과제: 취약 단원의 교재 핵심 개념 박스(shaded box)를 중심으로 스스로 복습한 이후, 다음 수업 시간에 본인만의 언어로 설명해보세요.';
+  if (pct >= 56) return '자기주도 과제: 틀린 단원의 교재에서 각 Example 별 첫 문제를 직접 다시 풀고, 각 문제별 주요 개념을 영어로 한 문장씩 노트에 정리해오세요.\n예) "Example 1-1. The slope shows the rate of change of a line."';
+  return '자기주도 과제: 취약 단원의 교재 핵심 개념 박스(shaded box)를 중심으로 스스로 복습한 이후, 다음 수업 시간에 본인만의 언어로 설명해보세요.';
 }
 
 // ── AUTH ERROR MESSAGES ────────────────────────────────────────
@@ -633,9 +633,182 @@ function showUnlinkedMessage(container) {
   container.innerHTML = `<div class="unlinked-msg">${msg}</div>`;
 }
 
+// ── STUDENT / PARENT HOME ──────────────────────────────────────
+// One subject at a time: latest result, chapter progress, what to do
+// next, score trend and recent tests. Colour = status (see getTier).
+let homeSubject = null;
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+function pctOf(s) { return Math.round(s.got / s.max * 100); }
+function chapterName(subject, value) {
+  const ch = getChapterData(subject, value);
+  return ch ? ch.label.replace(/^.*?—\s*/, '') : '';
+}
+function statusText(pct) {
+  if (pct >= 76) return '통과';
+  if (pct >= 56) return '보충 필요';
+  return '복습 필요';
+}
+function sortByDate(list) {
+  const ms = ts => (typeof ts === 'string' ? Date.parse(ts) : 0) || 0;
+  return [...list].sort((a, b) =>
+    (a.date || '').localeCompare(b.date || '') || ms(a.createdAt) - ms(b.createdAt));
+}
+
+function renderStudentHome() {
+  const wrap = document.getElementById('student-home');
+  if (!wrap) return;
+  const st = students.find(s => s.id === currentStudentView);
+  if (!st) { showUnlinkedMessage(wrap); return; }
+
+  const mine = scores.filter(s => s.studentId === st.id);
+  // Subjects: ones with scores (most recent first), then enrolled ones without scores
+  const bySubject = sortByDate(mine).reverse().map(s => s.subject);
+  const subjects = [...new Set([...bySubject, ...(st.subjects || [])])]
+    .filter(s => COURSE_DATA[s] && COURSE_DATA[s].length);
+  if (!subjects.includes(homeSubject)) homeSubject = subjects[0] || null;
+
+  const tabs = subjects.length > 1 ? `
+    <div class="sh-tabs" role="tablist">
+      ${subjects.map(s => `<button class="sh-tab${s === homeSubject ? ' active' : ''}" data-home-subject="${esc(s)}" role="tab">${esc(s)}</button>`).join('')}
+    </div>` : '';
+
+  const head = `
+    <div class="sh-head">
+      <div>
+        <div class="sh-kicker">${currentRole === 'parent' ? '자녀 학습 현황' : '내 학습 현황'}</div>
+        <h1 class="page-title">${esc(st.name)}</h1>
+      </div>
+      ${subjects.length === 1 ? `<span class="sh-subject">${esc(homeSubject)}</span>` : ''}
+    </div>
+    ${tabs}`;
+
+  const list = sortByDate(mine.filter(s => s.subject === homeSubject));
+  if (!homeSubject || list.length === 0) {
+    wrap.innerHTML = head + `
+      <div class="sh-card sh-empty">
+        <div class="sh-empty-title">아직 시험 기록이 없어요</div>
+        <div class="sh-empty-sub">${AP_SUBJECTS.includes(homeSubject)
+          ? 'AP 모의고사 결과는 아래 AP 탭에서 볼 수 있어요.'
+          : '첫 단원 시험을 보면 여기에 점수와 진도가 표시됩니다.'}</div>
+      </div>`;
+    bindHomeTabs(wrap);
+    return;
+  }
+
+  const latest   = list[list.length - 1];
+  const lp       = pctOf(latest);
+  const tier     = getTier(lp);
+  const chapters = COURSE_DATA[homeSubject];
+
+  // Best score per chapter → strip colour
+  const best = {};
+  list.forEach(s => { best[s.chapter] = Math.max(best[s.chapter] ?? 0, pctOf(s)); });
+  const passed = chapters.filter(c => (best[c.value] ?? -1) >= 76).length;
+  const weak   = chapters.filter(c => best[c.value] != null && best[c.value] < 76);
+
+  // Next step
+  let next;
+  if (lp >= 76) {
+    const i = chapters.findIndex(c => c.value === latest.chapter);
+    const nc = chapters[i + 1];
+    next = nc ? `${nc.value} ${chapterName(homeSubject, nc.value)} 시작` : '마지막 챕터까지 통과했어요';
+  } else if (lp >= 56) {
+    next = `다음 챕터 진행 + ${latest.chapter} 보충`;
+  } else {
+    next = `${latest.chapter} 복습 후 재시험`;
+  }
+
+  const avg = Math.round(list.reduce((a, s) => a + pctOf(s), 0) / list.length);
+
+  const strip = chapters.map(c => {
+    const b = best[c.value];
+    const cls = b == null ? 'none' : getTier(b);
+    const tip = `${c.value} ${chapterName(homeSubject, c.value)} · ${b == null ? '미응시' : b + '%'}`;
+    return `<span class="sh-seg sh-seg--${cls}" title="${esc(tip)}"></span>`;
+  }).join('');
+
+  // Trend (last 12 tests)
+  const pts = list.slice(-12);
+  const W = 600, H = 150, PX = 14, PY = 14;
+  const x = i => pts.length === 1 ? W / 2 : PX + i * (W - 2 * PX) / (pts.length - 1);
+  // Zoom the y-axis to the scores shown (always keeping the 76% pass line in view)
+  const lo = Math.max(0, Math.floor((Math.min(...pts.map(pctOf), 76) - 10) / 10) * 10);
+  const y = v => PY + (100 - v) * (H - 2 * PY) / (100 - lo);
+  const line = pts.map((s, i) => `${x(i).toFixed(1)},${y(pctOf(s)).toFixed(1)}`).join(' ');
+  // Dots are HTML so they stay round when the SVG line stretches to the card width.
+  const dots = pts.map((s, i) =>
+    `<span class="sh-dot sh-dot--${getTier(pctOf(s))}" style="left:${(x(i) / W * 100).toFixed(2)}%;top:${(y(pctOf(s)) / H * 100).toFixed(2)}%" title="${esc(s.chapter)} · ${s.date} · ${pctOf(s)}%"></span>`).join('');
+  const trend = `
+    <div class="sh-trend" role="img" aria-label="최근 ${pts.length}번 시험 점수 추이">
+      <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+        <line x1="0" x2="${W}" y1="${y(76)}" y2="${y(76)}" class="sh-passline"/>
+        ${pts.length > 1 ? `<polyline points="${line}" class="sh-line"/>` : ''}
+      </svg>
+      ${dots}
+    </div>`;
+
+  const recent = [...list].reverse().slice(0, 8).map(s => {
+    const p = pctOf(s);
+    return `<div class="sh-row">
+      <div class="sh-row-main">
+        <div class="sh-row-title">${esc(s.chapter)} <span class="sh-row-sub">${esc(chapterName(s.subject, s.chapter))}</span></div>
+        <div class="sh-row-meta">${esc(s.date)} · ${s.got}/${s.max}점</div>
+      </div>
+      <div class="sh-pct sh-pct--${getTier(p)}">${p}%</div>
+    </div>`;
+  }).join('');
+
+  wrap.innerHTML = head + `
+    <div class="sh-grid">
+      <div class="sh-card sh-hero">
+        <div class="sh-label">최근 시험 · ${esc(latest.chapter)} ${esc(chapterName(homeSubject, latest.chapter))}</div>
+        <div class="sh-big sh-big--${tier}">${lp}<span>%</span></div>
+        <div class="sh-status sh-status--${tier}"><i class="sh-dot-i"></i>${statusText(lp)}</div>
+        <div class="sh-meta">${esc(latest.date)} · ${latest.got}/${latest.max}점</div>
+      </div>
+
+      <div class="sh-card">
+        <div class="sh-kv"><span>다음 할 일</span><strong>${esc(next)}</strong></div>
+        <div class="sh-kv"><span>진도</span><strong>${passed} / ${chapters.length} 챕터 통과</strong></div>
+        <div class="sh-strip">${strip}</div>
+        <div class="sh-kv"><span>보충할 챕터</span><strong>${weak.length
+          ? weak.map(c => `<span class="sh-weak sh-pct--${getTier(best[c.value])}">${esc(c.value)} ${best[c.value]}%</span>`).join('')
+          : '없음'}</strong></div>
+        <div class="sh-kv"><span>평균</span><strong>${avg}% <span class="sh-muted">· 시험 ${list.length}회</span></strong></div>
+      </div>
+    </div>
+
+    <div class="sh-card">
+      <div class="sh-card-head"><span>점수 추이</span>
+        <span class="sh-legend"><i class="sh-lg sh-lg--green"></i>통과 76%+<i class="sh-lg sh-lg--amber"></i>보충 56–75%<i class="sh-lg sh-lg--red"></i>복습 55%-</span>
+      </div>
+      ${trend}
+    </div>
+
+    <div class="sh-card">
+      <div class="sh-card-head"><span>최근 시험</span></div>
+      ${recent}
+    </div>`;
+  bindHomeTabs(wrap);
+}
+
+function bindHomeTabs(wrap) {
+  wrap.querySelectorAll('[data-home-subject]').forEach(b =>
+    b.addEventListener('click', () => { homeSubject = b.dataset.homeSubject; renderStudentHome(); }));
+}
+
 // ── DASHBOARD ──────────────────────────────────────────────────
 function renderDashboard() {
   const isRestricted = (currentRole === 'student' || currentRole === 'parent');
+
+  // Students and parents get their own home; the teacher keeps the overview.
+  document.getElementById('student-home').style.display = isRestricted ? '' : 'none';
+  document.getElementById('teacher-dash').style.display = isRestricted ? 'none' : '';
+  document.getElementById('dash-header').style.display  = isRestricted ? 'none' : '';
+  if (isRestricted) { renderStudentHome(); return; }
 
   if (isRestricted && !currentStudentView) {
     document.getElementById('stat-total-students').textContent = '—';
@@ -701,12 +874,12 @@ function renderDashboard() {
       const pct  = Math.round(s.got / s.max * 100);
       const step = pct >= 76 ? '다음 챕터 진행' : pct >= 56 ? '보충 병행' : '복습 후 진행';
       return `<tr>
-        <td>${st ? st.name : '—'}</td>
-        <td>${s.subject ? `<span style="font-size:11px;color:var(--text-3)">${s.subject}</span> ` : ''}${s.chapter}</td>
-        <td>${s.date}</td>
-        <td><strong>${s.got}</strong>/${s.max} <span style="color:var(--text-2);font-size:12px">(${pct}%)</span></td>
-        <td><span class="badge badge-${getTier(pct)}">${pct}%</span></td>
-        <td style="font-size:13px;color:var(--text-2)">${step}</td>
+        <td data-label="학생">${st ? st.name : '—'}</td>
+        <td data-label="챕터">${s.subject ? `<span style="font-size:11px;color:var(--text-3)">${s.subject}</span> ` : ''}${s.chapter}</td>
+        <td data-label="날짜">${s.date}</td>
+        <td data-label="점수"><strong>${s.got}</strong>/${s.max} <span style="color:var(--text-2);font-size:12px">(${pct}%)</span></td>
+        <td data-label="결과"><span class="badge badge-${getTier(pct)}">${pct}%</span></td>
+        <td data-label="다음 스텝" style="font-size:13px;color:var(--text-2)">${step}</td>
       </tr>`;
     }).join('');
   }
@@ -746,11 +919,11 @@ function renderStageMap() {
     wrap.innerHTML = `
       <div class="stage-map">
         <div class="stage-map-header">
-          <span class="stage-map-title">🗺️ My Stage Map</span>
+          <span class="stage-map-title">챕터 진도</span>
           ${studentPickerHtml}
         </div>
         <div class="empty-state" style="padding:1.5rem;text-align:center;font-size:13.5px">
-          아직 테스트 기록이 없어요. 첫 번째 스테이지에 도전해보세요! 🚀
+          아직 테스트 기록이 없어요.
         </div>
       </div>`;
     document.getElementById('stage-student-pick')?.addEventListener('change', e => {
@@ -802,7 +975,7 @@ function renderStageMap() {
   const sectionsHtml = sections.map(({ subject, stages, cleared, total }) => {
     const cardsHtml = stages.map((stage, i) => {
       const { ch, status, bestPct } = stage;
-      const icon    = status === 'CLEARED' ? '⭐' : status === 'ATTEMPTED' ? '🔁' : '🔒';
+      const icon    = '';
       const pctTxt  = bestPct !== null ? bestPct + '%' : '미응시';
       // 챕터명에서 접두어 제거 후 줄임
       const shortName = ch.label.replace(/^[\w.]+\s*[\d.]*\s*—\s*/i, '').trim();
@@ -813,16 +986,15 @@ function renderStageMap() {
         ? `onclick="navigateToStageStats('${safeSubject}','${studentId}')" style="cursor:pointer"`
         : 'style="cursor:default"';
       return `
-        <div class="stage-card stage-card--${status.toLowerCase()}" ${attrs}>
-          <div class="stage-icon">${icon}</div>
-          <div class="stage-name">${ch.value}</div>
+        <div class="stage-card stage-card--${status === 'ATTEMPTED' && bestPct < 56 ? 'review' : status.toLowerCase()}" ${attrs}>
+                    <div class="stage-name">${ch.value}</div>
           <div class="stage-chapter" title="${ch.label}">${truncated}</div>
           <div class="stage-pct">${pctTxt}</div>
         </div>`;
     }).join('');
 
     return `
-      ${multiSubject ? `<div class="stage-subject-hdr">${subject} — ${cleared}/${total} 클리어</div>` : ''}
+      ${multiSubject ? `<div class="stage-subject-hdr">${subject} — ${cleared}/${total} 통과</div>` : ''}
       <div class="stage-cards">${cardsHtml}</div>`;
   }).join('');
 
@@ -830,10 +1002,10 @@ function renderStageMap() {
     <div class="stage-map">
       <div class="stage-map-header">
         <div class="stage-map-header-left">
-          <span class="stage-map-title">🗺️ My Stage Map</span>
+          <span class="stage-map-title">챕터 진도</span>
           ${studentPickerHtml}
         </div>
-        <span class="stage-map-summary">${totalCleared} / ${totalStages} 스테이지 클리어</span>
+        <span class="stage-map-summary">${totalCleared} / ${totalStages} 챕터 통과</span>
       </div>
       <div class="stage-progress-bar">
         <div class="stage-progress-fill" style="width:${pct}%"></div>
@@ -1212,8 +1384,8 @@ function renderStudents() {
             ${subjectBadges ? `<div class="s-subjects">${subjectBadges}</div>` : ''}
           </div>
           <div style="display:flex;flex-direction:column;gap:4px;align-items:flex-end">
-            ${currentRole === 'teacher' ? `<button class="btn-edit teacher-only" data-edit="${st.id}" title="편집">✏️</button>` : ''}
-            <button class="delete-btn teacher-only" data-del="${st.id}" title="삭제">✕</button>
+            ${currentRole === 'teacher' ? `<button class="btn-edit teacher-only" data-edit="${st.id}" title="편집">편집</button>` : ''}
+            <button class="delete-btn teacher-only" data-del="${st.id}" title="삭제">삭제</button>
           </div>
         </div>
         ${editForm}
@@ -1332,15 +1504,15 @@ function renderStats() {
       const pct  = Math.round(s.got / s.max * 100);
       const step = pct >= 76 ? '다음 챕터' : pct >= 56 ? '보충 병행' : '복습 후 진행';
       const delBtn = currentRole === 'teacher'
-        ? `<td><button class="delete-btn" data-del-score="${s.id}">✕</button></td>`
-        : '<td></td>';
+        ? `<td class="td-action"><button class="delete-btn" data-del-score="${s.id}">삭제</button></td>`
+        : '<td class="td-action"></td>';
       return `<tr>
-        <td>${st ? st.name : '—'}</td>
-        <td>${s.subject ? `<span style="font-size:11px;color:var(--text-3)">${s.subject}</span><br>` : ''}${s.chapter}</td>
-        <td>${s.date}</td>
-        <td><strong>${s.got}</strong>/${s.max} <span style="color:var(--text-2);font-size:12px">(${pct}%)</span></td>
-        <td><span class="badge badge-${getTier(pct)}">${pct}%</span></td>
-        <td style="font-size:13px;color:var(--text-2)">${step}</td>
+        <td data-label="학생">${st ? st.name : '—'}</td>
+        <td data-label="챕터">${s.subject ? `<span style="font-size:11px;color:var(--text-3)">${s.subject}</span><br>` : ''}${s.chapter}</td>
+        <td data-label="날짜">${s.date}</td>
+        <td data-label="점수"><strong>${s.got}</strong>/${s.max} <span style="color:var(--text-2);font-size:12px">(${pct}%)</span></td>
+        <td data-label="결과"><span class="badge badge-${getTier(pct)}">${pct}%</span></td>
+        <td data-label="다음 스텝" style="font-size:13px;color:var(--text-2)">${step}</td>
         ${delBtn}
       </tr>`;
     }).join('');
@@ -1369,8 +1541,8 @@ function renderStats() {
     data: {
       labels: chapterLabels,
       datasets: [{ label: '평균 성취도 (%)', data: chapterAvgs, borderWidth: 1.5, borderRadius: 5,
-        backgroundColor: chapterAvgs.map(v => v == null ? '#e5e5e5' : v >= 76 ? '#d8f3dc' : v >= 56 ? '#fef3c7' : '#fee2e2'),
-        borderColor:     chapterAvgs.map(v => v == null ? '#ccc'    : v >= 76 ? '#2d6a4f' : v >= 56 ? '#92400e' : '#991b1b'),
+        backgroundColor: chapterAvgs.map(v => v == null ? '#e9e9e7' : v >= 76 ? '#1d9e75' : v >= 56 ? '#e8961d' : '#e24b4a'),
+        borderColor:     'transparent', borderRadius: 4,
       }]
     },
     options: {
@@ -1392,8 +1564,8 @@ function renderStats() {
     data: {
       labels: ['76%+ (진행)','56–75% (보충)','~55% (복습)'],
       datasets: [{ data: [green, amber, red], borderWidth: 1.5,
-        backgroundColor: ['#d8f3dc','#fef3c7','#fee2e2'],
-        borderColor:     ['#2d6a4f','#92400e','#991b1b'],
+        backgroundColor: ['#1d9e75','#e8961d','#e24b4a'],
+        borderColor:     '#ffffff',
       }]
     },
     options: {
@@ -1419,7 +1591,7 @@ function renderStats() {
   if (chartTrend) chartTrend.destroy();
 
   if (multiStudent) {
-    const colors   = ['#2d6a4f','#92400e','#1e40af','#7c3aed','#be185d'];
+    const colors   = ['#18181b','#185fa5','#8e8e95','#0f6e56','#854f0b'];
     const datasets = students.map((st, i) => ({
       label: st.name,
       data:  trendData.filter(s => s.studentId === st.id)
@@ -1472,7 +1644,7 @@ function renderMaterials() {
   if (materials.length === 0) {
     el.innerHTML = `
       <div class="empty-state" style="padding:3rem 1rem">
-        <div style="font-size:2rem;margin-bottom:.5rem">📂</div>
+        
         <div>배포된 시험 파일이 없습니다.</div>
         <div style="font-size:.85rem;color:var(--muted);margin-top:.25rem">선생님이 파일을 배포하면 여기에 표시됩니다.</div>
       </div>`;
@@ -1492,7 +1664,7 @@ function renderMaterials() {
         </div>
       </div>
       <a href="#" onclick="matOpen('${m.id}'); return false;" class="btn-download">
-        📥 열기
+        열기
       </a>
     </div>
   `).join('');
@@ -1568,7 +1740,7 @@ function renderMaterialsAdmin() {
             <span class="mat-upload-date">${uploadedAt}</span>
           </div>
           <div class="mat-admin-title">${m.title}</div>
-          <div class="mat-filename">📄 ${m.fileName}</div>
+          <div class="mat-filename">${m.fileName}</div>
           <div class="mat-admin-actions">
             <span class="mat-access-count">${allowed.size}명 접근 허용</span>
             <button class="btn-sm" onclick="matTogglePanel('${m.id}')">접근 설정 ▾</button>
@@ -1854,7 +2026,7 @@ function calcAPGrade(composite, subject) {
   return 1;
 }
 function apGradeStars(grade) {
-  return '★'.repeat(grade || 0) + '☆'.repeat(5 - (grade || 0));
+  return '';
 }
 function apGradeColor(grade) {
   if (grade >= 4) return 'var(--green)';
@@ -2025,14 +2197,14 @@ function renderApFormSections() {
   wrap.innerHTML = `
     <div class="ap-section-block">
       <div class="ap-section-hdr">
-        <span>📝 Section I — MCQ (객관식)</span>
+        <span>Section I — MCQ (객관식)</span>
         <span class="ap-section-weight">${cfg.mcqWeightNote}</span>
       </div>
       ${mcqHtml}
     </div>
     <div class="ap-section-block">
       <div class="ap-section-hdr">
-        <span>✍️ Section II — FRQ (서술형)</span>
+        <span>Section II — FRQ (서술형)</span>
         <span class="ap-section-weight">최대 ${frqMaxTotal}점</span>
       </div>
       ${frqHtml}
@@ -2080,7 +2252,7 @@ window.updateApCompositePreview = function () {
       const diff = (nextCutoff.min - composite).toFixed(1);
       hintEl.textContent = `다음 등급(${grade + 1}점)까지 +${diff}점`;
     } else {
-      hintEl.textContent = grade === 5 ? '최고 등급 달성! 🎉' : '';
+      hintEl.textContent = grade === 5 ? '최고 등급' : '';
     }
   } else {
     displayEl.textContent = '—';
@@ -2189,22 +2361,22 @@ function renderApTeacherResults() {
 
     return `
       <tr>
-        <td>${st ? st.name : '—'}</td>
-        <td><span class="ap-subject-tag">${r.subject}</span></td>
-        <td>${r.examName || '—'}</td>
-        <td>${r.date || '—'}</td>
-        <td>
+        <td data-label="학생">${st ? st.name : '—'}</td>
+        <td data-label="과목"><span class="ap-subject-tag">${r.subject}</span></td>
+        <td data-label="시험명">${r.examName || '—'}</td>
+        <td data-label="날짜">${r.date || '—'}</td>
+        <td data-label="Composite">
           <strong style="font-variant-numeric:tabular-nums">${comp}</strong>
           <span style="color:var(--text-3);font-size:11px"> /${maxComp}</span>
           <div style="font-size:10px;color:var(--text-3);margin-top:2px">${mcqBreakdown}</div>
           <div style="font-size:10px;color:var(--text-3)">${frqBreakdown}</div>
         </td>
-        <td>
+        <td data-label="AP 등급">
           <span class="ap-grade-badge" style="background:${apGradeBg(grade)};color:${apGradeColor(grade)}">
-            ${grade}점&nbsp;${apGradeStars(grade)}
+            ${grade}점
           </span>
         </td>
-        <td>
+        <td class="td-action">
           <button class="btn-sm btn-danger-sm" onclick="deleteApScore('${r.id}')">삭제</button>
         </td>
       </tr>`;
